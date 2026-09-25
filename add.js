@@ -1,10 +1,20 @@
 /**
- * 9Router AutoLogin Google — Add Accounts
+ * 9Router AutoLogin Google — Add Accounts via UI Automation
  *
- * Bulk add Google accounts to AntiGravity provider via OAuth API.
- * Uses puppeteer-extra with stealth plugin + real Chrome browser.
- *
- * Usage: node add.js (or via menu in index.js)
+ * Flow:
+ * 1. Buka browser dan navigasi ke target URL (9Router Dashboard)
+ * 2. Klik Provider > Antigravity
+ * 3. Untuk setiap akun di akun.txt:
+ *    - Klik Add > I Understand, Continue
+ *    - Tab baru terbuka (Google Login)
+ *    - Isi email > klik Next
+ *    - Isi password > klik Next
+ *    - Klik I Understand (jika ada Google Workspace TOS)
+ *    - Klik Login / Allow / Continue
+ *    - Akun berhasil > dihapus dari akun.txt
+ *    - Browser ditutup, delay 3 detik
+ *    - Buka browser baru untuk akun berikutnya
+ * 4. Selesai jika semua akun sudah ditambahkan
  */
 
 const puppeteer = require('puppeteer-extra');
@@ -13,37 +23,32 @@ puppeteer.use(StealthPlugin());
 
 const fs = require('fs');
 const path = require('path');
-const readline = require('readline');
-const http = require('http');
 
 // ══════════════════════════════════════
 //  CONFIG
 // ══════════════════════════════════════
 const BASE_URL = 'http://localhost:20128';
-const REDIRECT_URI = `${BASE_URL}/callback`;
+const TARGET_URL = `${BASE_URL}/dashboard/providers/antigravity`;
 const AKUN_FILE = path.join(__dirname, 'akun.txt');
 const PROFILES_DIR = path.join(__dirname, 'profiles');
-const SCREEN_WIDTH = 1920;
-const SCREEN_HEIGHT = 1080;
+const DELAY_BETWEEN_ACCOUNTS_MS = 3000;
 
 // ══════════════════════════════════════
-//  COLORS & HELPERS
+//  COLORS & LOGGING
 // ══════════════════════════════════════
-const COLORS = ['\x1b[36m', '\x1b[33m', '\x1b[35m', '\x1b[32m', '\x1b[34m'];
 const RESET = '\x1b[0m';
 const RED = '\x1b[31m';
 const GREEN = '\x1b[32m';
 const YELLOW = '\x1b[33m';
+const CYAN = '\x1b[36m';
+const BOLD = '\x1b[1m';
+const DIM = '\x1b[2m';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function log(workerId, msg) {
-  console.log(`${COLORS[workerId % COLORS.length]}[Worker ${workerId + 1}]${RESET} ${msg}`);
-}
-
-function ask(query) {
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  return new Promise((resolve) => { rl.question(query, (a) => { rl.close(); resolve(a.trim()); }); });
+function log(msg, color = RESET) {
+  const ts = new Date().toLocaleTimeString();
+  console.log(`${DIM}[${ts}]${RESET} ${color}${msg}${RESET}`);
 }
 
 // ══════════════════════════════════════
@@ -73,221 +78,345 @@ function detectBrowser() {
 }
 
 // ══════════════════════════════════════
-//  ACCOUNT MANAGEMENT
+//  ACCOUNT FILE MANAGEMENT
 // ══════════════════════════════════════
-const completed = new Set();
-const failed = [];
-
 function readAccounts() {
+  if (!fs.existsSync(AKUN_FILE)) return [];
   const content = fs.readFileSync(AKUN_FILE, 'utf-8').trim();
   if (!content) return [];
-  return content.split('\n')
-    .map((l) => { const t = l.trim(); if (!t) return null; const [email, password] = t.split('|'); return { email, password, raw: t }; })
+  return content
+    .split('\n')
+    .map((l) => {
+      const t = l.trim();
+      if (!t || !t.includes('|')) return null;
+      const [email, password] = t.split('|');
+      return { email: email.trim(), password: password.trim(), raw: t };
+    })
     .filter((a) => a?.email && a?.password);
 }
 
-function markDone(raw) {
-  completed.add(raw);
-  const lines = fs.readFileSync(AKUN_FILE, 'utf-8').split('\n').filter((l) => !completed.has(l.trim()));
+function removeAccountFromTxt(rawLine) {
+  if (!fs.existsSync(AKUN_FILE)) return;
+  const lines = fs
+    .readFileSync(AKUN_FILE, 'utf-8')
+    .split('\n')
+    .filter((l) => l.trim() !== rawLine.trim());
   fs.writeFileSync(AKUN_FILE, lines.join('\n'));
 }
 
 // ══════════════════════════════════════
-//  HTTP
-// ══════════════════════════════════════
-function request(method, url, { body, cookie } = {}) {
-  return new Promise((resolve, reject) => {
-    const u = new URL(url);
-    const opts = { hostname: u.hostname, port: u.port, path: u.pathname + u.search, method, headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) } };
-    const req = http.request(opts, (res) => {
-      let d = '';
-      res.on('data', (c) => (d += c));
-      res.on('end', () => { const cookies = res.headers['set-cookie'] || []; try { resolve({ status: res.statusCode, data: JSON.parse(d), cookies }); } catch { resolve({ status: res.statusCode, data: d, cookies }); } });
-    });
-    req.on('error', reject);
-    req.setTimeout(30000, () => { req.destroy(); reject(new Error('Timeout')); });
-    if (body) req.write(JSON.stringify(body));
-    req.end();
-  });
-}
-
-// ══════════════════════════════════════
-//  9ROUTER API
-// ══════════════════════════════════════
-async function startOAuth(cookie) {
-  const res = await request('GET', `${BASE_URL}/api/oauth/antigravity/authorize?redirect_uri=${encodeURIComponent(REDIRECT_URI)}`, { cookie });
-  if (res.status !== 200) throw new Error(`OAuth failed (${res.status})`);
-  const { authUrl, codeVerifier, state } = res.data;
-  if (!authUrl || !codeVerifier || !state) throw new Error('Incomplete OAuth response');
-  return { authUrl, codeVerifier, state };
-}
-
-async function exchangeToken(cookie, { code, codeVerifier, state }) {
-  const res = await request('POST', `${BASE_URL}/api/oauth/antigravity/exchange`, { cookie, body: { code, redirectUri: REDIRECT_URI, codeVerifier, state } });
-  if (res.status !== 200 && res.status !== 201) throw new Error(`Exchange failed (${res.status})`);
-  return res.data;
-}
-
-// ══════════════════════════════════════
-//  GOOGLE LOGIN
+//  CLICK HELPER
 // ══════════════════════════════════════
 async function clickFirst(page, selectors) {
-  for (const sel of selectors) { try { const el = await page.$(sel); if (el) { await el.click(); return true; } } catch {} }
+  for (const sel of selectors) {
+    try {
+      const el = await page.$(sel);
+      if (el) {
+        await el.click();
+        return true;
+      }
+    } catch {}
+  }
   return false;
 }
 
-async function googleLogin(authUrl, email, password, workerId, workerCount, browserInfo) {
-  const w = Math.floor(SCREEN_WIDTH / workerCount);
-  const profileDir = path.join(PROFILES_DIR, `worker-${workerId + 1}`);
+// ══════════════════════════════════════
+//  PROCESS SINGLE ACCOUNT
+// ══════════════════════════════════════
+async function processAccount(account, index, total, browserInfo) {
+  const { email, password, raw } = account;
+  log(`\n========================================`, CYAN);
+  log(`[${index + 1}/${total}] Memproses Akun: ${BOLD}${email}${RESET}`, CYAN);
+  log(`========================================`, CYAN);
 
-  if (fs.existsSync(profileDir)) fs.rmSync(profileDir, { recursive: true, force: true });
+  const profileDir = path.join(PROFILES_DIR, `temp-profile`);
+  if (fs.existsSync(profileDir)) {
+    try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {}
+  }
   fs.mkdirSync(profileDir, { recursive: true });
 
-  log(workerId, `Launching ${browserInfo.name}...`);
   const opts = {
-    headless: false, defaultViewport: null, userDataDir: profileDir,
-    args: ['--incognito', '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-sync', '--disable-blink-features=AutomationControlled', `--window-size=${w},${SCREEN_HEIGHT}`, `--window-position=${workerId * w},0`],
-    ignoreDefaultArgs: ['--enable-automation'],
+    headless: false,
+    defaultViewport: null,
+    userDataDir: profileDir,
+    args: [
+      '--start-maximized',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-extensions',
+      '--disable-sync',
+      '--disable-blink-features=AutomationControlled'
+    ],
+    ignoreDefaultArgs: ['--enable-automation']
   };
   if (browserInfo.path) opts.executablePath = browserInfo.path;
+
+  log(`Membuka browser ${browserInfo.name}...`);
   const browser = await puppeteer.launch(opts);
 
   try {
     const pages = await browser.pages();
     const page = pages[0] || await browser.newPage();
-    let authCode = null;
 
-    // Intercept callback redirect
-    await page.setRequestInterception(true);
-    page.on('request', (req) => {
-      const url = req.url();
-      if (url.startsWith(REDIRECT_URI)) { authCode = new URL(url).searchParams.get('code'); req.abort(); return; }
-      req.continue();
+    // 1. Buka browser dan navigasi ke target URL
+    log(`Navigasi ke ${BASE_URL}...`);
+    await page.goto(BASE_URL, { waitUntil: 'networkidle2', timeout: 30000 });
+
+    // 2. Klik Provider > Antigravity
+    const currentUrl = page.url();
+    if (!currentUrl.includes('/dashboard/providers/antigravity')) {
+      log('Klik Provider...');
+      const providerSel = 'a[href="/dashboard/providers"]';
+      await page.waitForSelector(providerSel, { visible: true, timeout: 15000 });
+      await page.click(providerSel);
+      await sleep(1000);
+
+      log('Klik Antigravity...');
+      const antigravitySel = 'a[href="/dashboard/providers/antigravity"]';
+      await page.waitForSelector(antigravitySel, { visible: true, timeout: 15000 });
+      await page.click(antigravitySel);
+      await page.waitForFunction(() => window.location.pathname.includes('/antigravity'), { timeout: 10000 });
+      await sleep(1000);
+    }
+
+    // 3. Klik Add
+    log('Klik tombol Add...');
+    await page.waitForFunction(() => {
+      const buttons = Array.from(document.querySelectorAll('button'));
+      return buttons.some((b) => b.innerText.trim().endsWith('Add'));
+    }, { timeout: 15000 });
+
+    await page.evaluate(() => {
+      const buttons = Array.from(document.querySelectorAll('button'));
+      const btn = buttons.find((b) => b.innerText.trim().endsWith('Add'));
+      if (btn) btn.click();
+    });
+    await sleep(1000);
+
+    // 4. Klik I Understand, Continue (Modal Dialog)
+    log('Klik "I Understand, Continue"...');
+    await page.waitForFunction(() => {
+      const buttons = Array.from(document.querySelectorAll('button'));
+      return buttons.some((b) => b.innerText.includes('I Understand, Continue'));
+    }, { timeout: 15000 });
+
+    // Siapkan listener untuk tab baru Google OAuth sebelum klik
+    const googleTargetPromise = browser.waitForTarget(
+      (target) => target.url().includes('accounts.google.com'),
+      { timeout: 30000 }
+    );
+
+    await page.evaluate(() => {
+      const buttons = Array.from(document.querySelectorAll('button'));
+      const btn = buttons.find((b) => b.innerText.includes('I Understand, Continue'));
+      if (btn) btn.click();
     });
 
-    await page.goto(authUrl, { waitUntil: 'networkidle2', timeout: 30000 });
-    if (authCode) { log(workerId, 'Auth code (auto)'); return authCode; }
+    // 5. Tab baru terbuka (Google Login)
+    log('Menunggu tab Google Login terbuka...');
+    const googleTarget = await googleTargetPromise;
+    const googlePage = await googleTarget.page();
+    await googlePage.bringToFront();
+    log('Tab Google Login aktif');
 
-    // Email
-    log(workerId, 'Email: ' + email);
-    await page.waitForSelector('#identifierId', { visible: true, timeout: 15000 });
-    await page.type('#identifierId', email, { delay: 20 });
+    // 6. Isi email > klik Next
+    log(`Mengisi email: ${email}...`);
+    await googlePage.waitForSelector('#identifierId, input[type="email"]', { visible: true, timeout: 20000 });
     await sleep(500);
-    await page.keyboard.press('Enter');
+    await googlePage.type('#identifierId', email, { delay: 25 });
+    await sleep(500);
 
-    // Password
-    log(workerId, 'Password...');
+    log('Klik Next (email)...');
+    const nextEmailClicked = await clickFirst(googlePage, [
+      '#identifierNext button',
+      '#identifierNext',
+      'button::-p-text(Next)',
+      'button::-p-text(Berikutnya)',
+      'button::-p-text(Selanjutnya)'
+    ]);
+    if (!nextEmailClicked) await googlePage.keyboard.press('Enter');
+
+    // 7. Isi password > klik Next
+    log('Menunggu form password...');
     await sleep(2000);
-    for (let a = 0; a < 10; a++) {
-      if (!page.url().includes('/identifier') || page.url().includes('/challenge') || page.url().includes('/pwd')) break;
-      if (await page.$('input[type="password"]')) break;
+    let pwdInput = null;
+    for (let attempt = 0; attempt < 15; attempt++) {
+      for (const sel of [
+        'input[type="password"][name="Passwd"]',
+        'input[type="password"]',
+        '#password input'
+      ]) {
+        try {
+          pwdInput = await googlePage.waitForSelector(sel, { visible: true, timeout: 2000 });
+          if (pwdInput) break;
+        } catch {}
+      }
+      if (pwdInput) break;
       await sleep(1000);
     }
-    let pwd = null;
-    for (const sel of ['input[type="password"][name="Passwd"]', 'input[type="password"]', '#password input']) {
-      try { pwd = await page.waitForSelector(sel, { visible: true, timeout: 5000 }); if (pwd) break; } catch {}
-    }
-    if (!pwd) throw new Error('Password field not found');
-    await sleep(500);
-    await pwd.type(password, { delay: 20 });
-    await sleep(500);
-    await page.keyboard.press('Enter');
+    if (!pwdInput) throw new Error('Input field password tidak ditemukan');
 
-    // Consent (retry loop)
-    log(workerId, 'Consent...');
+    log('Mengisi password...');
+    await sleep(500);
+    await pwdInput.type(password, { delay: 25 });
+    await sleep(500);
+
+    log('Klik Next (password)...');
+    const nextPwdClicked = await clickFirst(googlePage, [
+      '#passwordNext button',
+      '#passwordNext',
+      'button::-p-text(Next)',
+      'button::-p-text(Berikutnya)',
+      'button::-p-text(Selanjutnya)'
+    ]);
+    if (!nextPwdClicked) await googlePage.keyboard.press('Enter');
+
+    // 8 & 9. Consent loop: Klik I Understand & Klik Login / Allow
+    log('Menunggu persetujuan / consent Google...');
+    const understandSelectors = [
+      '#gaplustosNext button',
+      '#gaplustosNext',
+      'button::-p-text(I understand)',
+      'button::-p-text(Saya mengerti)',
+      'button::-p-text(I Understand)'
+    ];
+
+    const consentSelectors = [
+      '#submit_approve_access button',
+      '#submit_approve_access',
+      'button::-p-text(Allow)',
+      'button::-p-text(Izinkan)',
+      'button::-p-text(Continue)',
+      'button::-p-text(Lanjutkan)',
+      'button::-p-text(Sign in)',
+      'button::-p-text(Masuk)',
+      'button::-p-text(Login)'
+    ];
+
+    let accountAdded = false;
     const t0 = Date.now();
-    while (!authCode && Date.now() - t0 < 30000) {
-      try { await page.evaluate(() => window.scrollBy(0, 300)); } catch {}
-      if (await clickFirst(page, ['#gaplustosNext button', '#gaplustosNext', 'button::-p-text(I understand)'])) { log(workerId, 'I Understand'); await sleep(2000); continue; }
-      if (await clickFirst(page, ['button::-p-text(Sign in)', 'button::-p-text(Masuk)'])) { log(workerId, 'Sign in'); await sleep(2000); continue; }
-      if (await clickFirst(page, ['#submit_approve_access button', '#submit_approve_access', 'button::-p-text(Allow)', 'button::-p-text(Continue)', 'button::-p-text(Izinkan)'])) { log(workerId, 'Allow'); await sleep(2000); continue; }
+
+    while (Date.now() - t0 < 45000) {
+      // Cek apakah tab Google sudah selesai / redirect ke callback / ditutup
+      if (googlePage.isClosed()) {
+        accountAdded = true;
+        break;
+      }
+
+      try {
+        const u = googlePage.url();
+        if (u.includes('/callback') || u.startsWith(BASE_URL)) {
+          log('OAuth redirect berhasil terdeteksi!');
+          accountAdded = true;
+          break;
+        }
+      } catch {}
+
+      // Scroll sedikit jika ada consent offscreen
+      try { await googlePage.evaluate(() => window.scrollBy(0, 300)); } catch {}
+
+      // Coba klik "I Understand"
+      if (await clickFirst(googlePage, understandSelectors)) {
+        log('Klik "I Understand" berhasil', YELLOW);
+        await sleep(2000);
+        continue;
+      }
+
+      // Coba klik "Login" / "Allow"
+      if (await clickFirst(googlePage, consentSelectors)) {
+        log('Klik "Login / Allow" berhasil', YELLOW);
+        await sleep(2000);
+        continue;
+      }
+
       await sleep(1000);
     }
 
-    // Final check
-    if (!authCode) { const s = Date.now(); while (!authCode && Date.now() - s < 10000) await sleep(300); }
-    if (!authCode) { try { const u = page.url(); if (u.startsWith(REDIRECT_URI)) authCode = new URL(u).searchParams.get('code'); } catch {} }
-    if (!authCode) throw new Error('Auth code not captured');
+    if (!accountAdded) {
+      // Cek final URL atau window close
+      if (googlePage.isClosed()) {
+        accountAdded = true;
+      } else {
+        const u = googlePage.url();
+        if (u.includes('/callback') || u.startsWith(BASE_URL)) accountAdded = true;
+      }
+    }
 
-    log(workerId, 'Auth code captured!');
-    return authCode;
-  } finally { await browser.close(); }
-}
+    if (!accountAdded) {
+      throw new Error('Timeout: OAuth consent tidak selesai dalam waktu 45 detik');
+    }
 
-// ══════════════════════════════════════
-//  LOGIN FLOW
-// ══════════════════════════════════════
-async function loginAccount(cookie, account, workerId, idx, total, workerCount, browserInfo) {
-  const { email, password } = account;
-  log(workerId, `=== ${idx + 1}/${total}: ${email} ===`);
-  try {
-    log(workerId, 'OAuth...');
-    const { authUrl, codeVerifier, state } = await startOAuth(cookie);
-    const code = await googleLogin(authUrl, email, password, workerId, workerCount, browserInfo);
-    log(workerId, 'Exchange...');
-    const result = await exchangeToken(cookie, { code, codeVerifier, state });
-    log(workerId, `${GREEN}SUCCESS: ${result.connection?.email || email}${RESET}`);
-    markDone(account.raw);
+    // 10. Akun berhasil > dihapus dari akun.txt
+    log(`BERHASIL: Akun ${email} terdaftar ke AntiGravity!`, GREEN);
+    removeAccountFromTxt(raw);
+    log(`Akun ${email} telah dihapus dari akun.txt`, GREEN);
     return true;
-  } catch (err) {
-    log(workerId, `${RED}FAILED: ${email} — ${err.message}${RESET}`);
-    failed.push({ email, error: err.message, workerId });
-    return false;
-  }
-}
 
-async function runWorker(workerId, accounts, total, workerCount, cookie, browserInfo) {
-  let ok = 0;
-  for (let i = 0; i < accounts.length; i++) {
-    if (await loginAccount(cookie, accounts[i], workerId, accounts[i]._idx, total, workerCount, browserInfo)) ok++;
-    if (i < accounts.length - 1) { log(workerId, 'Delay 1s...'); await sleep(1000); }
+  } catch (err) {
+    log(`GAGAL: ${email} — ${err.message}`, RED);
+    return false;
+  } finally {
+    // 11. Browser ditutup, delay 3 detik
+    log('Menutup browser...');
+    try { await browser.close(); } catch {}
+    log(`Delay ${DELAY_BETWEEN_ACCOUNTS_MS / 1000} detik sebelum akun berikutnya...`, DIM);
+    await sleep(DELAY_BETWEEN_ACCOUNTS_MS);
   }
-  log(workerId, `Done. ${ok} added.`);
-  return ok;
 }
 
 // ══════════════════════════════════════
-//  MAIN
+//  MAIN EXECUTION
 // ══════════════════════════════════════
 (async () => {
-  const accounts = readAccounts();
-  const total = accounts.length;
-  const browser = detectBrowser();
-
   console.log(`\n${GREEN}========================================${RESET}`);
-  console.log(`${GREEN}  9Router AutoLogin Google${RESET}`);
+  console.log(`${GREEN}  9Router AutoLogin Google — UI Script  ${RESET}`);
   console.log(`${GREEN}========================================${RESET}`);
-  console.log(`Accounts : ${total}`);
-  console.log(`Browser  : ${browser.name}${browser.path ? '' : ' (bundled)'}`);
 
-  if (!total) { console.log(`${YELLOW}No accounts in akun.txt${RESET}`); return; }
+  const browserInfo = detectBrowser();
+  log(`Browser terdeteksi : ${browserInfo.name}${browserInfo.path ? ` (${browserInfo.path})` : ''}`);
 
-  const n = Math.max(1, Math.min(total, parseInt(await ask(`\nWorkers (1-${total}, default 5): `)) || 5));
-  console.log(`\n${GREEN}Workers: ${n}${RESET} | ~${Math.ceil(total / n)} per worker | ${Math.floor(SCREEN_WIDTH / n)}x${SCREEN_HEIGHT}px\n`);
+  const initialAccounts = readAccounts();
+  const total = initialAccounts.length;
 
-  const cookie = null;
-  const t0 = Date.now();
-
-  if (!fs.existsSync(PROFILES_DIR)) fs.mkdirSync(PROFILES_DIR, { recursive: true });
-
-  const chunks = Array.from({ length: n }, () => []);
-  accounts.forEach((a, i) => { a._idx = i; chunks[i % n].push(a); });
-
-  const promises = [];
-  for (let i = 0; i < n; i++) {
-    if (!chunks[i].length) continue;
-    promises.push(runWorker(i, chunks[i], total, n, cookie, browser));
-    if (i < n - 1) await sleep(3000);
+  if (total === 0) {
+    log(`Tidak ada akun di akun.txt!`, YELLOW);
+    console.log(`Pastikan isi akun.txt dengan format: email|password (satu per baris)\n`);
+    return;
   }
-  await Promise.all(promises);
 
-  const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+  log(`Total akun ditemukan: ${total}`);
+
+  let successCount = 0;
+  let failCount = 0;
+
+  // 12 & 13. Buka browser baru untuk akun berikutnya, selesai jika semua akun sudah ditambahkan
+  for (let i = 0; i < total; i++) {
+    // Re-read file akun untuk mendapatkan akun teratas yang belum selesai
+    const currentAccounts = readAccounts();
+    if (currentAccounts.length === 0) {
+      log('Semua akun di akun.txt telah selesai diproses!', GREEN);
+      break;
+    }
+
+    const currentAccount = currentAccounts[0];
+    const ok = await processAccount(currentAccount, i, total, browserInfo);
+    if (ok) {
+      successCount++;
+    } else {
+      failCount++;
+      // Pindahkan akun gagal ke baris terakhir agar tidak stuck di akun yang sama
+      removeAccountFromTxt(currentAccount.raw);
+      fs.appendFileSync(AKUN_FILE, `\n${currentAccount.raw}`);
+    }
+  }
+
   console.log(`\n${GREEN}========================================${RESET}`);
-  console.log(`${GREEN}  SUMMARY${RESET}`);
+  console.log(`${GREEN}  RINGKASAN PROSES${RESET}`);
   console.log(`${GREEN}========================================${RESET}`);
-  console.log(`${GREEN}Completed : ${completed.size}${RESET}`);
-  if (failed.length) { console.log(`${RED}Failed    : ${failed.length}${RESET}`); failed.forEach((f) => console.log(`  ${RED}- ${f.email}: ${f.error}${RESET}`)); }
-  console.log(`Total     : ${total}`);
-  console.log(`Time      : ${elapsed}s`);
+  console.log(`Total akun awal : ${total}`);
+  console.log(`${GREEN}Berhasil        : ${successCount}${RESET}`);
+  if (failCount > 0) {
+    console.log(`${RED}Gagal / Retry   : ${failCount}${RESET}`);
+  }
   console.log(`${GREEN}========================================${RESET}\n`);
 })();
