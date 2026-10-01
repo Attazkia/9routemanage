@@ -16,9 +16,10 @@ const fs = require('fs');
 // ══════════════════════════════════════
 //  CONFIG
 // ══════════════════════════════════════
-const BASE_URL = 'http://localhost:20128';
+const BASE_URL = 'http://127.0.0.1:20128';
 const PAGE_SIZE = 100;
 const TARGET_MODEL = 'claude-opus-4-6-thinking';
+const QUOTA_KEY = 'claude_gpt_weekly';
 
 // ══════════════════════════════════════
 //  COLORS
@@ -105,8 +106,21 @@ async function fetchConnections() {
 async function fetchQuota(id, retries = 2) {
   for (let i = 1; i <= retries; i++) {
     try {
-      const res = await httpGet(`${BASE_URL}/api/usage/${id}`);
+      const res = await httpGet(`${BASE_URL}/api/usage/${id}?force=1`);
+      // Detect expired: message contains 'expired' or no quotas returned
       if (res.message?.includes('expired') && (!res.quotas || !Object.keys(res.quotas).length)) return { _expired: true };
+      // New API format: quotas is { claude_gpt_weekly: { used, total, resetAt, ... }, ... }
+      if (res.quotas && res.quotas[QUOTA_KEY]) {
+        const q = res.quotas[QUOTA_KEY];
+        return {
+          used: q.used,
+          total: q.total,
+          resetAt: q.resetAt,
+          remainingPercentage: q.remainingPercentage,
+          displayName: q.displayName || QUOTA_KEY,
+        };
+      }
+      // No matching quota key found
       return res.quotas || {};
     } catch {
       if (i < retries) await new Promise(r => setTimeout(r, 500));
@@ -121,17 +135,18 @@ async function fetchAllQuotas(connections) {
   const results = await Promise.all(connections.map(async (conn) => {
     const q = await fetchQuota(conn.id);
     const expired = q?._expired === true;
-    const m = (!expired && q) ? q[TARGET_MODEL] : null;
+    // q now directly has { used, total, resetAt, ... } if QUOTA_KEY was found
+    const hasData = !expired && q && typeof q.used === 'number';
     done++;
     process.stdout.write(`\r  Checking quotas... ${done}/${connections.length}`);
     return {
       id: conn.id,
       email: conn.email || conn.name,
       expired,
-      used: m ? m.used : '?',
-      total: m ? m.total : '?',
-      remaining: m ? m.total - m.used : '?',
-      resetAt: m ? m.resetAt : null,
+      used: hasData ? q.used : '?',
+      total: hasData ? q.total : '?',
+      remaining: hasData ? q.total - q.used : '?',
+      resetAt: hasData ? q.resetAt : null,
     };
   }));
   process.stdout.write(`\r  Checked ${connections.length} accounts in ${((Date.now() - t0) / 1000).toFixed(1)}s${' '.repeat(20)}\n`);
